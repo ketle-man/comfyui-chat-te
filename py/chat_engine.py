@@ -12,6 +12,8 @@ duplicate because it's the same object throughout.
 """
 
 import base64
+import contextlib
+import inspect
 import io as _io
 import random
 
@@ -38,6 +40,27 @@ def _ensure_prompt_server_progress_state():
             PromptServer.instance.last_prompt_id = None
     except Exception:
         pass
+
+
+@contextlib.contextmanager
+def _own_model_state(clip):
+    """Yields extra kwargs for clip.generate().
+
+    Newer ComfyUI keeps the KV cache in a ModelState. Without one, generate()
+    registers its own as "ephemeral", which only the end of a *node* releases:
+    after a chat it would stay loaded until some workflow runs, and a node
+    ending mid-chat would release it under the running generation. Passing our
+    own state avoids both; it is released here."""
+    if "state" not in inspect.signature(clip.generate).parameters:
+        yield {}
+        return
+    from comfy.model_state import ModelState
+
+    state = ModelState()
+    try:
+        yield {"state": state}
+    finally:
+        state.release()
 
 
 def _decode_image_ref(ref) -> torch.Tensor:
@@ -95,15 +118,18 @@ def run_chat(
         seed = random.randint(0, 2**31 - 1)
 
     tokens = clip.tokenize(prompt_text, images=images)
-    token_ids = clip.generate(
-        tokens,
-        do_sample=temperature > 0,
-        max_length=max_tokens,
-        temperature=max(temperature, 0.01),
-        top_k=top_k,
-        top_p=top_p,
-        repetition_penalty=repetition_penalty,
-        seed=seed,
-    )
+    # inference_mode: the same environment ComfyUI's prompt worker gives a node.
+    with torch.inference_mode(), _own_model_state(clip) as state_kwargs:
+        token_ids = clip.generate(
+            tokens,
+            do_sample=temperature > 0,
+            max_length=max_tokens,
+            temperature=max(temperature, 0.01),
+            top_k=top_k,
+            top_p=top_p,
+            repetition_penalty=repetition_penalty,
+            seed=seed,
+            **state_kwargs,
+        )
     raw_text = clip.decode(token_ids, skip_special_tokens=True)
     return extract_tool_calls(strip_thinking(raw_text))

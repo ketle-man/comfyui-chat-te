@@ -13,7 +13,7 @@ ComfyUIの Qwen-Image-Edit 用テキストエンコーダー(Qwen2.5-VL-7B、Qwe
 
 ## 必要環境
 
-- **比較的新しいComfyUI**(`CLIP.generate()`によるテキスト生成のネイティブサポートが必要。動作確認: ComfyUI 0.33.1 / commit `72865f4` / 2026-08-13)。古いComfyUIでは`clip.generate`メソッド自体が存在せず動作しません。
+- **比較的新しいComfyUI**(`CLIP.generate()`によるテキスト生成のネイティブサポートが必要。動作確認: ComfyUI 0.50.0 / 2026-12-23)。古いComfyUIでは`clip.generate`メソッド自体が存在せず動作しません。
 - **Qwen2.5-VL-7B-Instruct**、**Qwen3-VL-4B/8B**、または**Qwen3.5**(0.8B/2B/4B/9B/27Bのdense版。ファイル名に`qwen3.5`/`qwen3_5`/`qwen35`を含むもの)のテキストエンコーダーファイル(`models/text_encoders/`配下)。**Qwen2.5-VLの3B・32B・72B、Qwen3(非VL)、Qwen3-VL-32B、Qwen3.5のMoE版(35B-A3B等)は非対応**です(サイズ・アーキテクチャの不一致、またはComfyUI本体が汎用チャット用のネイティブ生成経路を持たないため)。`.safetensors`形式のほか、**`.gguf`形式にも対応**しています(下記「GGUF形式について」参照)。
 - 追加のPython依存パッケージは不要です(ComfyUI同梱のものだけで動作します)。GGUF形式のテキストエンコーダーを使う場合のみ、`ComfyUI-GGUF`(city96)および/または`gguf`(calcuis)カスタムノードが別途必要です。
 
@@ -77,6 +77,7 @@ ComfyUIの Qwen-Image-Edit 用テキストエンコーダー(Qwen2.5-VL-7B、Qwe
 - GGUF形式のロードには`ComfyUI-GGUF`(city96)または`gguf`(calcuis)が必要です。未インストールの場合は`.gguf`ファイルを選択してもロード時にエラーメッセージが表示されます。
 - tool calling(OpenAIの`tools`/`tool_choice`、Qwenの`<tool_call>`/`<tool_response>`タグ形式)は実装済みで、単発呼び出し・複数呼び出しの並列実行・複数ターンにわたる往復のいずれも実地で動作確認済みです。
 - Chat TEはHTTPリクエストのスレッドでモデルの読み込み・解放を行います。ComfyUIのモデル管理はキュー処理スレッドだけが触る前提でロックが無いため、v0.8.1から起動時に排他制御を追加しています(起動ログに`Chat TE: model-manager thread guard installed`と出ます)。ComfyUIの更新で内部が変わった場合は警告を出してこの保護が無効になり、画像生成との同時実行でキュー処理が止まることがあります。
+- ワークフローの実行中にチャットやモデルのロードをすると、そのワークフローが終わるまで待ってから処理します(v0.8.2以降、ComfyUI v0.48以降)。300秒待っても終わらない場合は「ComfyUI is still running a workflow」(HTTP 503)を返します。待ち時間は環境変数`CHAT_TE_MAX_WAIT`(秒)で変えられます。ノードの中から同期的にChat TEのAPIを呼ぶと、互いに待ち合って必ずこの時間切れになります。非同期(`async`)のノードからは呼べます。
 - チャット応答の冒頭に稀に`addCriterion`のような余分なトークンが混入することがあります。原因未調査です。
 
 ## 謝辞

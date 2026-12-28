@@ -40,7 +40,9 @@ as `self.clip`. `find_transformer()` below reads that attribute name back
 instead of assuming a fixed one, so both architectures resolve the same way.
 """
 
+import json
 import logging
+import os
 import threading
 
 import torch
@@ -55,7 +57,7 @@ QWEN25_VL_STOP_TOKENS = [151643, 151645]
 # support for text encoders is a recent addition, so this is quoted in the
 # error message below as a known-working reference point, not asserted as a
 # hard minimum -- older commits may or may not have it.
-_VERIFIED_COMFYUI_REF = "ComfyUI 0.42.0 (2026-10-19)"
+_VERIFIED_COMFYUI_REF = "ComfyUI 0.50.0 (2026-12-23)"
 
 
 class ChatBackendUnsupportedError(RuntimeError):
@@ -166,20 +168,45 @@ def _patch_stop_tokens(transformer):
         logger.info("Chat TE: patched missing stop_tokens onto %s", type(config).__name__)
 
 
+_SAFETENSORS_DTYPES = {
+    "F16": torch.float16,
+    "BF16": torch.bfloat16,
+    "F32": torch.float32,
+    "F8_E4M3": torch.float8_e4m3fn,
+    "F8_E5M2": torch.float8_e5m2,
+}
+
+
+def _read_safetensors_tensor(path, name):
+    """Read one tensor with ordinary file I/O; None if the file doesn't have it.
+
+    Deliberately not safetensors.safe_open(): that memory-maps the file, and
+    with ComfyUI 0.50 reading through it crashed the whole process (access
+    violation) when the same checkpoint had already been loaded and used for
+    generation, i.e. on simply pressing Load a second time."""
+    with open(path, "rb") as f:
+        header_size = int.from_bytes(f.read(8), "little")
+        info = json.loads(f.read(header_size)).get(name)
+        if info is None:
+            return None
+        dtype = _SAFETENSORS_DTYPES.get(info["dtype"])
+        if dtype is None:
+            logger.warning("Chat TE: %s has unsupported dtype %s in %s", name, info["dtype"], path)
+            return None
+        start, end = info["data_offsets"]
+        data = bytearray(end - start)
+        f.seek(8 + header_size + start)
+        if f.readinto(data) != len(data):
+            raise OSError(f"{path} is truncated")
+    return torch.frombuffer(data, dtype=dtype).reshape(info["shape"])
+
+
 def _load_lm_head_tensor(model_path):
-    import os
-    import json
-
-    from safetensors import safe_open
-
     if model_path is None:
         return None
 
     if os.path.isfile(model_path) and model_path.endswith(".safetensors"):
-        with safe_open(model_path, framework="pt", device="cpu") as f:
-            if "lm_head.weight" in f.keys():
-                return f.get_tensor("lm_head.weight")
-        return None
+        return _read_safetensors_tensor(model_path, "lm_head.weight")
 
     if os.path.isdir(model_path):
         index_path = os.path.join(model_path, "model.safetensors.index.json")
@@ -188,8 +215,7 @@ def _load_lm_head_tensor(model_path):
                 index = json.load(f)
             shard = index.get("weight_map", {}).get("lm_head.weight")
             if shard:
-                with safe_open(os.path.join(model_path, shard), framework="pt", device="cpu") as f:
-                    return f.get_tensor("lm_head.weight")
+                return _read_safetensors_tensor(os.path.join(model_path, shard), "lm_head.weight")
 
     return None
 

@@ -13,6 +13,7 @@ import logging
 from aiohttp import web
 
 from .model_filenames import is_supported_qwen_vl_filename
+from .turn import TurnTimeoutError, comfy_turn
 
 logger = logging.getLogger(__name__)
 
@@ -74,12 +75,20 @@ async def handle_load(request: web.Request) -> web.Response:
             )
             return clip, None  # lm_head, if missing, is read from disk by chat_state.py itself
 
-        clip, lm_head_weight = await asyncio.to_thread(_load)
-        STATE.set_clip(clip, model_name=model_name, source="panel", model_path=path, lm_head_weight=lm_head_weight)
+        def _load_and_register():
+            # Turn first, STATE.lock second (inside set_clip): the loader node takes that lock
+            # while its workflow holds the turn, so the opposite order could deadlock.
+            with comfy_turn():
+                clip, lm_head_weight = _load()
+                STATE.set_clip(clip, model_name=model_name, source="panel", model_path=path, lm_head_weight=lm_head_weight)
+
+        await asyncio.to_thread(_load_and_register)
         return web.json_response({"status": "ok", "model_name": model_name})
     except (ChatBackendUnsupportedError, gguf_support.GGUFSupportUnavailableError) as e:
         logger.warning("Chat TE: unsupported ComfyUI install: %s", e)
         return web.json_response({"error": str(e)}, status=400)
+    except TurnTimeoutError as e:
+        return web.json_response({"error": str(e)}, status=503)
     except Exception as e:
         logger.exception("Chat TE: failed to load model")
         return web.json_response({"error": str(e)}, status=500)
@@ -116,7 +125,7 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
         enable_thinking = bool(body.get("enable_thinking", True))
 
         def _run():
-            with STATE.lock:
+            with comfy_turn(), STATE.lock:  # in this order, see handle_load
                 return run_chat(
                     STATE.clip,
                     messages,
@@ -142,6 +151,8 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
             "model": STATE.model_name or "qwen2.5-vl-chat-te",
             "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
         })
+    except TurnTimeoutError as e:
+        return web.json_response({"error": {"message": str(e)}}, status=503)
     except Exception as e:
         logger.exception("Chat TE: generation failed")
         return web.json_response({"error": {"message": str(e)}}, status=500)

@@ -39,7 +39,18 @@ def _install_model_manager_guard():
         logging.getLogger(__name__).exception("Chat TE: failed to install model-manager guard")
 
 
+def _install_turns():
+    # Generate only while no workflow node is running. See py/turn.py.
+    try:
+        from .py.turn import install
+
+        install()
+    except Exception:
+        logging.getLogger(__name__).exception("Chat TE: failed to install execution turns")
+
+
 _install_model_manager_guard()
+_install_turns()
 _register_http_routes()
 
 
