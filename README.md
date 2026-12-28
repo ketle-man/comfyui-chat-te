@@ -1,10 +1,10 @@
 # Chat TE
 
-ComfyUIの Qwen-Image-Edit 用テキストエンコーダー(Qwen2.5-VL-7B、Qwen3-VL-4B/8B、Qwen3.5)を、**別のLLMを追加ロードすることなく**そのままチャット(マルチターン・vision対応)として使えるようにするComfyUIカスタムノードです。
+ComfyUIの Qwen-Image-Edit 用テキストエンコーダー(Qwen2.5-VL-7B、Qwen3-VL-4B/8B、Qwen3.5など)や、Gemma 4などComfyUIが読めるほかの文章生成対応エンコーダーを、**別のLLMを追加ロードすることなく**そのままチャット(マルチターン・vision対応)として使えるようにするComfyUIカスタムノードです。
 
 ![Chat TE screenshot](docs/chatTE_image.png)
 
-- **VRAM節約**: チャット専用に別のLLMをロードしません。ComfyUIが既にロードしているQwen2.5-VL/Qwen3-VL/Qwen3.5のCLIPをそのまま使い回します。
+- **VRAM節約**: チャット専用に別のLLMをロードしません。ComfyUIが既にロードしているCLIPをそのまま使い回します。
 - **段階的な画像生成**: ラフ案について会話しながらプロンプトを練り、そのままチャットから画像編集/生成ノードのプロンプト欄に送り込めます。
 
 ## 仕組み
@@ -15,6 +15,14 @@ ComfyUIの Qwen-Image-Edit 用テキストエンコーダー(Qwen2.5-VL-7B、Qwe
 
 - **比較的新しいComfyUI**(`CLIP.generate()`によるテキスト生成のネイティブサポートが必要。動作確認: ComfyUI 0.50.0 / 2026-12-23)。古いComfyUIでは`clip.generate`メソッド自体が存在せず動作しません。
 - **Qwen2.5-VL-7B-Instruct**、**Qwen3-VL-4B/8B**、または**Qwen3.5**(0.8B/2B/4B/9B/27Bのdense版。ファイル名に`qwen3.5`/`qwen3_5`/`qwen35`を含むもの)のテキストエンコーダーファイル(`models/text_encoders/`配下)。**Qwen2.5-VLの3B・32B・72B、Qwen3(非VL)、Qwen3-VL-32B、Qwen3.5のMoE版(35B-A3B等)は非対応**です(サイズ・アーキテクチャの不一致、またはComfyUI本体が汎用チャット用のネイティブ生成経路を持たないため)。`.safetensors`形式のほか、**`.gguf`形式にも対応**しています(下記「GGUF形式について」参照)。
+- v0.11.0以降は、次のモデルにも対応します(safetensorsのみ。GGUFは非対応)。
+
+  | モデル | 使える大きさ | 補足 |
+  | --- | --- | --- |
+  | **Gemma 4** | E2B(確認済み)、E4B・12B・31B(未確認) | 画像・思考・tool callingに対応。26B-A4Bと、LTX-2.x用に射影層を同梱したファイル(`...with-proj-ltx...`)は非対応 |
+  | **Qwen3.8** | 27B(dense版) | 重いモデルです。VRAM 12GBでは1トークンに0.6〜5秒ほどかかりました |
+  | **WeVisOne-VL** | 2B・4B(ComfyUI v0.45以降) | 物体検出・OCR向けのモデル。位置を`<ref>名前</ref><box>...</box>`(0〜1000の座標)で答えます。長い会話・日本語の会話・tool callingには向きません。Thinking modeは無視されます |
+
 - 追加のPython依存パッケージは不要です(ComfyUI同梱のものだけで動作します)。GGUF形式のテキストエンコーダーを使う場合のみ、`ComfyUI-GGUF`(city96)および/または`gguf`(calcuis)カスタムノードが別途必要です。
 
 ### GGUF形式について
@@ -35,7 +43,7 @@ ComfyUIの Qwen-Image-Edit 用テキストエンコーダー(Qwen2.5-VL-7B、Qwe
 
 1. ComfyUI左サイドバーの「Chat TE」タブを開く
 2. ヘッダー右の⚙(設定)アイコンをクリックして設定パネルを開き、モデル選択のプルダウンからテキストエンコーダーファイルを選んで「Load」をクリック(ロード状態はヘッダーの丸印の色でも常に確認できます: 灰=未ロード/緑=ロード済み/赤=エラー)
-   - **Thinking mode**(Qwen3-VL/Qwen3.5のみ有効。Qwen2.5-VLでは無視されます): デフォルトON(モデルの自然な挙動のまま何も手を加えません)。Qwen3.5は既定で思考してから答えるため、完結した`<think>...</think>`ブロックは応答から自動的に取り除かれます(思考が長引いてMax tokensに達した場合は未完結の思考がそのまま表示されるので、Max tokensを増やすかThinking modeをOFFにしてください)。OFFにすると空の`<think></think>`ブロックを付加して思考過程の出力を抑制し即答させますが、モデルによっては(特にlm_headを共有=tied embeddingsな軽量モデル、例: Qwen3-VL-4B)出力が崩れることを実機で確認しているため、基本的にはONのままにしてください。
+   - **Thinking mode**(Qwen3-VL/Qwen3.5/Qwen3.8/Gemma 4で有効。Qwen2.5-VLとWeVisOne-VLでは無視されます): デフォルトON(モデルの自然な挙動のまま何も手を加えません)。Qwen3.5は既定で思考してから答えるため、完結した`<think>...</think>`ブロックは応答から自動的に取り除かれます(思考が長引いてMax tokensに達した場合は未完結の思考がそのまま表示されるので、Max tokensを増やすかThinking modeをOFFにしてください)。OFFにすると空の`<think></think>`ブロックを付加して思考過程の出力を抑制し即答させますが、モデルによっては(特にlm_headを共有=tied embeddingsな軽量モデル、例: Qwen3-VL-4B)出力が崩れることを実機で確認しているため、基本的にはONのままにしてください。
    - **Max tokens**: 1回の応答で生成する最大トークン数(デフォルト512)。
    - **Repetition penalty**(デフォルト1.05、1〜1.5): 同じ文や単語の繰り返しを抑える強さ。繰り返しが出るときは1.1〜1.2に上げてください。1で無効。1.4前後まで上げると文がおかしくなりやすくなります。
    - **Presence penalty**(デフォルト0、0〜2): まだ使っていない言葉を出やすくします。長いタグの列挙などで重複が出るときに使います。「Reset」で両方をデフォルトに戻せます(どちらの値もブラウザに保存されます)。
@@ -73,12 +81,12 @@ ComfyUIの Qwen-Image-Edit 用テキストエンコーダー(Qwen2.5-VL-7B、Qwe
 - 繰り返しの抑制は`repetition_penalty`(0.5〜2、省略時1.05)と`presence_penalty`(-2〜2、省略時0)で指定できます(v0.10.0以降)。範囲外の値はHTTP 400になります。`frequency_penalty`は非対応で、無視されます。
 - ストリーミング中に接続を閉じると、次のトークンで生成が止まります(ワークフローの終了待ちの間も止められます)。思考中の内容は`delta.reasoning_content`、ツール呼び出しは最後にまとめて`delta.tool_calls`で届きます。Max tokensに達した場合の`finish_reason`は`length`です。
 - 外部ツールをこのエンドポイントに向けることができます。[ComfyUI-Workflow-Studio](https://github.com/ketle-man/ComfyUI-Workflow-Studio)のAI TOOLタブが「LM Studio」/「Lemonade」バックエンドとして送るリクエスト形式(エンドポイント・非ストリーミング・画像添付・tool calling)は、いずれもコードレベルの比較でこのAPIと一致することを確認済みです。Backend URLをこのComfyUIのアドレスに向けるだけで追加実装なしに接続できる見込みですが、実際に2つのインスタンスを繋いだ動作確認はまだ行っていません。
-- プロンプトに埋め込む前に、Qwenの特殊トークン(`<|im_start|>`等)がユーザー入力・ツール結果に含まれていても無害化するサニタイズ処理が入っています(ロール偽装によるプロンプトインジェクション対策、`py/chat_template.py`の`_sanitize`)。
+- プロンプトに埋め込む前に、QwenやGemma 4の特殊トークン(`<|im_start|>`、`<|turn>`等)がユーザー入力・ツール結果に含まれていても無害化するサニタイズ処理が入っています(ロール偽装によるプロンプトインジェクション対策、`py/chat_template.py`・`py/gemma_template.py`の`_sanitize`)。
 
 ## 既知の制限事項
 
-- 対応アーキテクチャはQwen2.5-VL-**7B**、Qwen3-VL-**4B/8B**、Qwen3.5(dense版)のみです。Qwen2.5-VLの3B/32B/72B、Qwen3(非VL、テキストのみ)、Qwen3-VL-32B、Qwen3.5のMoE版は非対応です(Qwen3非VLはComfyUI本体が汎用チャット用の生成経路を持たず、画像生成モデル専用のテキストエンコーダー実装に固定でルーティングされるため)。
-- 一部のファイルはファイル名と実際のモデルサイズが一致していない場合があります(例: ファイル名に`fp16`とだけ書かれていて7B版のように見えても、中身がQwen2.5-VL-3Bだった実例あり)。ロード時に「Could not find a supported Qwen language model inside this CLIP」というエラーが出た場合は、まずファイルの実体が本当に対応サイズかを疑ってください。
+- 対応モデルは「必要環境」に挙げたものだけです。Qwen2.5-VLの3B/32B/72B、Qwen3(非VL、テキストのみ)、Qwen3-VL-32B、Qwen3.5のMoE版は非対応です(Qwen3非VLはComfyUI本体が汎用チャット用の生成経路を持たず、画像生成モデル専用のテキストエンコーダー実装に固定でルーティングされるため)。
+- 一部のファイルはファイル名と実際のモデルサイズが一致していない場合があります(例: ファイル名に`fp16`とだけ書かれていて7B版のように見えても、中身がQwen2.5-VL-3Bだった実例あり)。ロード時に「Could not find a supported language model inside this CLIP」というエラーが出た場合は、まずファイルの実体が本当に対応サイズかを疑ってください。
 - パネルからの独立ロード、またはワークフロー側の独自ロードとの組み合わせでは、真のゼロコストVRAM共有にはなりません(上記「グラフノードから使う」を参照)。
 - GGUF形式のロードには`ComfyUI-GGUF`(city96)または`gguf`(calcuis)が必要です。未インストールの場合は`.gguf`ファイルを選択してもロード時にエラーメッセージが表示されます。
 - tool calling(OpenAIの`tools`/`tool_choice`、Qwenの`<tool_call>`/`<tool_response>`タグ形式)は実装済みで、単発呼び出し・複数呼び出しの並列実行・複数ターンにわたる往復のいずれも実地で動作確認済みです。

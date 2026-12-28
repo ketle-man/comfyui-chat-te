@@ -88,16 +88,16 @@ def _check_generate_support(clip):
     transformer = find_transformer(clip)
     if transformer is None:
         return (
-            "Could not find a supported Qwen language model inside this CLIP "
+            "Could not find a supported language model inside this CLIP "
             "(expected clip.cond_stage_model.<name>.transformer, where <name> "
             "is cond_stage_model.clip -- e.g. Qwen2.5-VL's 'qwen25_7b' or "
             "Qwen3-VL's 'qwen3vl_8b'/'qwen3vl_4b'). Make sure the loaded text "
-            "encoder is a Qwen2.5-VL, Qwen3-VL or Qwen3.5 model loaded with "
-            "CLIPType.QWEN_IMAGE."
+            "encoder is a Qwen2.5-VL, Qwen3-VL, Qwen3.5, Qwen3.8, Gemma 4 or "
+            "WeVisOne-VL model (LTX-2.x text encoders with projections don't work)."
         )
     if not callable(getattr(transformer, "generate", None)):
         return (
-            "The loaded Qwen model has no generate() method (missing "
+            "The loaded model has no generate() method (missing "
             f"BaseGenerate support). Please update ComfyUI (verified working "
             f"on {_VERIFIED_COMFYUI_REF})."
         )
@@ -129,6 +129,41 @@ def find_transformer(clip):
     return None
 
 
+# paralaif/ComfyUI-WeVisOne-VL distributes the weights under these names -> ComfyUI's own.
+_WEVISONE_PREFIXES = {"model.lm_head.": "lm_head.", "model.": "model.language_model.", "visual.": "model.visual."}
+
+
+def load_wevisone_state_dict(path):
+    """Read a WeVisOne-VL file of either packaging, for ComfyUI's own loader."""
+    import comfy.utils
+
+    sd = comfy.utils.load_torch_file(path, safe_load=True)
+    if "visual.merger.linear_fc2.weight" not in sd:
+        return sd
+
+    def rename(key):
+        for old, new in _WEVISONE_PREFIXES.items():
+            if key.startswith(old):
+                return new + key[len(old):]
+        return key
+
+    return {rename(key): value for key, value in sd.items()}
+
+
+def _config_name(transformer):
+    return type(getattr(getattr(transformer, "model", None), "config", None)).__name__
+
+
+def is_gemma4(transformer) -> bool:
+    """Gemma4Config, Gemma4_E2B_Config, ... in comfy/text_encoders/gemma4.py."""
+    return _config_name(transformer).startswith("Gemma4")
+
+
+def is_wevisone(transformer) -> bool:
+    # ComfyUI instantiates a per-size subclass with a name of its own.
+    return any(cls.__name__ == "WeVisOne" for cls in type(transformer).__mro__)
+
+
 def supports_thinking_mode(transformer) -> bool:
     """Qwen3 (including Qwen3-VL) defaults to "thinking mode" -- a
     <think>...</think> block emitted before the real answer -- and relies on
@@ -137,7 +172,12 @@ def supports_thinking_mode(transformer) -> bool:
     would just be confusing, unrequested-looking text. Distinguished via the
     model's own config class name: every Qwen3(-VL) config in
     comfy/text_encoders/llama.py is named "Qwen3...Config"; Qwen25_7BVLI's is
-    not."""
+    not.
+
+    WeVisOne-VL is built on Qwen3-VL but never thinks, and the empty block makes it
+    answer plain questions as if they were about an image."""
+    if is_wevisone(transformer):
+        return False
     config = getattr(getattr(transformer, "model", None), "config", None)
     return "Qwen3" in type(config).__name__ if config is not None else False
 
@@ -149,10 +189,10 @@ def _guess_qwen_text_encoder_path():
     try:
         import folder_paths
 
-        from .model_filenames import is_supported_qwen_vl_filename
+        from .model_filenames import is_qwen_vl_filename
 
         for name in folder_paths.get_filename_list("text_encoders"):
-            if is_supported_qwen_vl_filename(name):
+            if is_qwen_vl_filename(name):
                 return folder_paths.get_full_path("text_encoders", name)
     except Exception:
         pass
@@ -245,6 +285,9 @@ def _patch_lm_head(transformer, model_path, lm_head_weight=None):
     inner_model = getattr(transformer, "model", None)
     if inner_model is None or getattr(inner_model, "lm_head", None) is not None:
         return  # already has one (or nothing to attach it to)
+
+    if is_gemma4(transformer) or is_wevisone(transformer):
+        return  # Gemma 4 ties its embeddings by design, WeVisOne builds its own lm_head
 
     config = getattr(inner_model, "config", None)
     if config is not None and type(config).__name__ == "Qwen35Config":

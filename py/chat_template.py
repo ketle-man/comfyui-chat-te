@@ -81,7 +81,7 @@ def _format_tool_calls(tool_calls):
     return "\n".join(blocks)
 
 
-def _message_text_and_images(message):
+def message_text_and_images(message):
     """Normalize one OpenAI/Ollama-style message into (text, [image_ref, ...])."""
     content = message.get("content")
     images = list(message.get("images") or [])  # Ollama-style flat list, if present
@@ -144,13 +144,13 @@ def build_prompt(messages, tools=None, system_prompt=None, append_no_think=False
             continue
 
         if role == "tool":
-            text, _images = _message_text_and_images(message)
+            text, _images = message_text_and_images(message)
             pending_tool_responses.append(_sanitize(text))
             continue
 
         flush_tool_responses()
 
-        text, images = _message_text_and_images(message)
+        text, images = message_text_and_images(message)
         text = _sanitize(text)
         vision_prefix = VISION_TOKENS * len(images)
         image_refs.extend(images)

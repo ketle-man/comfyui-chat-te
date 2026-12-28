@@ -5,7 +5,7 @@ import { app } from "../../scripts/app.js";
 //
 // Talks to this same custom node's own /v1/chat/completions and
 // /chat_te/* routes (see py/routes.py). No separate LLM process --
-// the backend is whatever Qwen2.5-VL CLIP is currently registered
+// the backend is whatever CLIP is currently registered
 // (loaded from here, or connected via the QwenChatBridgeLoader node).
 // ============================================================
 
@@ -266,7 +266,7 @@ function buildPanel(container) {
                     <textarea id="chat-te-sysprompt" class="chat-te-sysprompt" placeholder="System prompt (optional)"></textarea>
                 </div>
                 <div class="chat-te-row">
-                    <label class="chat-te-inline-label" title="Qwen3-VL / Qwen3.5 only -- ignored by Qwen2.5-VL models. Leave this on unless you specifically want to suppress the model's reasoning preamble; turning it off has caused broken output on at least one model (Qwen3-VL-4B).">
+                    <label class="chat-te-inline-label" title="Qwen3-VL / Qwen3.5 / Qwen3.8 / Gemma 4 -- ignored by Qwen2.5-VL and WeVisOne-VL. Leave this on unless you specifically want to suppress the model's reasoning preamble; turning it off has caused broken output on at least one model (Qwen3-VL-4B).">
                         <input id="chat-te-thinking" type="checkbox" checked>
                         Thinking mode
                     </label>
@@ -436,7 +436,7 @@ function buildPanel(container) {
             const names = data.text_encoders || [];
             setSelectOptions(modelSelect, names.length
                 ? names.map((n) => ({ value: n, label: n }))
-                : [{ value: "", label: "(no Qwen text encoder found in models/text_encoders)" }]);
+                : [{ value: "", label: "(no supported text encoder found in models/text_encoders)" }]);
         } catch (e) {
             setSelectOptions(modelSelect, [{ value: "", label: "(failed to list text encoders)" }]);
         }

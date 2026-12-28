@@ -23,7 +23,7 @@ import numpy as np
 import torch
 from PIL import Image
 
-from . import chat_state
+from . import chat_state, gemma_template
 from .chat_template import build_prompt, extract_tool_calls, split_partial, strip_thinking
 from .turn import ChatCancelled
 
@@ -99,6 +99,12 @@ def _watch_tokens(callback):
         yield
 
 
+def _inner_tokenizer(clip):
+    """The actual tokenizer inside ComfyUI's per-model wrapper."""
+    wrapper = clip.tokenizer
+    return getattr(wrapper, getattr(wrapper, "clip", ""), None)
+
+
 def _interrupted_exception():
     import comfy.model_management
 
@@ -144,12 +150,30 @@ def run_chat(
 
     transformer = chat_state.find_transformer(clip)
     thinking_capable = transformer is not None and chat_state.supports_thinking_mode(transformer)
-    prompt_text, image_refs = build_prompt(
-        messages,
-        tools=tools,
-        system_prompt=system_prompt,
-        append_no_think=thinking_capable and not enable_thinking,
-    )
+    tokenizer = _inner_tokenizer(clip)
+    prefix_ids = []
+    if gemma := chat_state.is_gemma4(transformer):
+        prompt_text, image_refs, reply_prefix = gemma_template.build_prompt(
+            messages,
+            tools=tools,
+            system_prompt=system_prompt,
+            thinking=enable_thinking,
+            prime_empty_thought=getattr(tokenizer, "prime_empty_thought", False),
+        )
+        if reply_prefix:
+            prefix_ids = tokenizer.tokenizer(reply_prefix)["input_ids"]
+    else:
+        prompt_text, image_refs = build_prompt(
+            messages,
+            tools=tools,
+            system_prompt=system_prompt,
+            append_no_think=thinking_capable and not enable_thinking,
+        )
+
+    def decode(ids):
+        text = clip.decode(prefix_ids + ids, skip_special_tokens=True)
+        return gemma_template.to_qwen_markup(text) if gemma else text
+
     images = [_decode_image_ref(ref) for ref in image_refs]
 
     if seed is None:
@@ -166,7 +190,7 @@ def run_chat(
         started = time.monotonic()
         if on_partial is None or started < next_partial:
             return
-        on_partial(*split_partial(clip.decode(ids, skip_special_tokens=True)))
+        on_partial(*split_partial(decode(ids)))
         # Decoding restarts from the first token each time, so long replies cost more:
         # keep it below about a tenth of the time.
         now = time.monotonic()
@@ -194,8 +218,6 @@ def run_chat(
         # ComfyUI's Cancel reaches a chat only in versions where it is one global flag. The
         # exception is a BaseException there too, which would escape the HTTP handler.
         raise ChatCancelled("Interrupted by ComfyUI's Cancel") from None
-    raw_text = clip.decode(token_ids, skip_special_tokens=True)
-    content, tool_calls = extract_tool_calls(strip_thinking(raw_text))
-    # The last token of a reply the model ended itself is a special (stop) token.
-    truncated = len(token_ids) >= max_tokens and bool(clip.decode(token_ids[-1:], skip_special_tokens=True))
+    content, tool_calls = extract_tool_calls(strip_thinking(decode(token_ids)))
+    truncated = len(token_ids) >= max_tokens and token_ids[-1] not in transformer.model.config.stop_tokens
     return ChatResult(content, tool_calls, truncated)

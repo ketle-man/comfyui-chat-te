@@ -18,7 +18,7 @@ import uuid
 
 from aiohttp import web
 
-from .model_filenames import is_supported_qwen_vl_filename
+from .model_filenames import is_supported_filename, is_wevisone_filename
 from .turn import ChatCancelled, TurnTimeoutError, comfy_turn
 
 logger = logging.getLogger(__name__)
@@ -40,7 +40,7 @@ async def handle_list_text_encoders(request: web.Request) -> web.Response:
         names += folder_paths.get_filename_list("clip_gguf")
     except Exception:
         pass  # ComfyUI-GGUF not installed -- no .gguf files registered under this key
-    names = sorted(set(n for n in names if is_supported_qwen_vl_filename(n)))
+    names = sorted(set(n for n in names if is_supported_filename(n)))
     return web.json_response({"text_encoders": names})
 
 
@@ -56,7 +56,7 @@ async def handle_status(request: web.Request) -> web.Response:
 
 async def handle_load(request: web.Request) -> web.Response:
     from . import gguf_support
-    from .chat_state import STATE, ChatBackendUnsupportedError
+    from .chat_state import STATE, ChatBackendUnsupportedError, load_wevisone_state_dict
 
     try:
         body = await request.json()
@@ -74,11 +74,15 @@ async def handle_load(request: web.Request) -> web.Response:
         def _load():
             if gguf_support.is_gguf_path(path):
                 return gguf_support.load_gguf_clip(path, comfy.sd.CLIPType.QWEN_IMAGE)
-            clip = comfy.sd.load_clip(
-                ckpt_paths=[path],
-                embedding_directory=folder_paths.get_folder_paths("embeddings"),
-                clip_type=comfy.sd.CLIPType.QWEN_IMAGE,
-            )
+            options = {
+                "embedding_directory": folder_paths.get_folder_paths("embeddings"),
+                "clip_type": comfy.sd.CLIPType.QWEN_IMAGE,
+            }
+            if is_wevisone_filename(model_name):
+                sd = load_wevisone_state_dict(path)
+                clip = comfy.sd.load_text_encoder_state_dicts([sd], **options)
+            else:
+                clip = comfy.sd.load_clip(ckpt_paths=[path], **options)
             return clip, None  # lm_head, if missing, is read from disk by chat_state.py itself
 
         def _load_and_register():
@@ -224,7 +228,7 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
 
     if not STATE.is_loaded():
         return web.json_response(
-            {"error": {"message": "No chat model loaded. Load a Qwen2.5-VL text encoder from the Chat TE panel first."}},
+            {"error": {"message": "No chat model loaded. Load a text encoder from the Chat TE panel first."}},
             status=400,
         )
 
