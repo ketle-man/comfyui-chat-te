@@ -25,6 +25,7 @@ import functools
 import logging
 import os
 import threading
+import time
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +35,10 @@ _loop = None
 
 class TurnTimeoutError(RuntimeError):
     """ComfyUI stayed busy with a workflow for longer than the allowed wait."""
+
+
+class ChatCancelled(RuntimeError):
+    """The chat was stopped before it finished."""
 
 
 def _max_wait():
@@ -94,10 +99,26 @@ async def _release(executor, turn):
         executor.turn_changed.notify_all()
 
 
+def _wait_for_grant(future, max_wait, cancel):
+    """future.result(timeout=max_wait) that also ends when `cancel` is set."""
+    deadline = time.monotonic() + max_wait
+    while True:
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            return future.result(timeout=remaining if cancel is None else min(0.2, remaining))
+        except concurrent.futures.TimeoutError:
+            if future.done() or time.monotonic() >= deadline:
+                raise
+            if cancel is not None and cancel.is_set():
+                raise ChatCancelled("Stopped") from None
+
+
 @contextlib.contextmanager
-def comfy_turn(max_wait=None):
+def comfy_turn(max_wait=None, cancel=None):
     """Hold ComfyUI's execution turn. Call from a worker thread, never from an event
-    loop, and never while holding a lock that a node might need."""
+    loop, and never while holding a lock that a node might need.
+
+    cancel: optional threading.Event that ends the wait with ChatCancelled."""
     executor, loop = _executor, _loop
     if executor is None or loop is None or not loop.is_running():
         yield
@@ -107,7 +128,7 @@ def comfy_turn(max_wait=None):
     max_wait = _max_wait() if max_wait is None else max_wait
     future = asyncio.run_coroutine_threadsafe(_acquire(executor, turn), loop)
     try:
-        future.result(timeout=max_wait)
+        _wait_for_grant(future, max_wait, cancel)
     except BaseException as e:
         with turn.lock:
             # The turn may have been granted just as the wait ran out; then simply use it.

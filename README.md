@@ -40,6 +40,8 @@ ComfyUIの Qwen-Image-Edit 用テキストエンコーダー(Qwen2.5-VL-7B、Qwe
    - **Video frames**(デフォルト8、1〜32): 動画を添付したときに等間隔で抜き出すフレーム数。各フレームは画像1枚分のvisionトークンを消費します。
    - システムプロンプトはブラウザの`localStorage`に保存され、ComfyUIやパネルを再読み込みしても保持されます。
 3. チャット欄で会話。画像はドロップゾーンにドラッグ&ドロップで添付でき、vision付きの質問ができます。複数ターンの文脈は自動的に保持されます。ドロップした画像はチャットへの添付と同時にComfyUIの`input/`フォルダにもアップロードされるので、同じ画像をワークフロー側で使うのに再度ドロップし直す必要はありません(下記5.)。添付画像のプレビューと「Send to workflow」ボタンは、メッセージを送信しても消えません。ユーザーが「×」で明示的にクリアするか、新しい画像を添付するまで表示され続けるので、チャットで内容を練ってからワークフローに送る、という順序でも操作できます。
+   - 返答は生成しながら少しずつ表示されます(v0.9.0以降、ComfyUI v0.47以降。それより古いComfyUIでは最後にまとめて表示)。思考中は、その内容が薄い文字で表示されます。
+   - 生成中は「Send」が「Stop」に変わります。押すと生成が止まり、そこまでの文は会話に残ります。まだ何も書かれていなければ、送った文が入力欄に戻ります。
 4. キャンバス上でプロンプトを書き込みたいノード(例: `QwenVLTextEncoder`など、`prompt`/`text`/`user_prompt`という名前のウィジェットを持つノード)を選択した状態で、アシスタントの返答にある「Send to encoder」ボタンを押すと、その内容がウィジェットに書き込まれます
 5. 画像を添付した状態でキャンバス上の`LoadImage`など`image`という名前のウィジェットを持つノードを選択し、添付プレビューの「Send to workflow」ボタンを押すと、アップロード済みのファイル名がそのウィジェットに書き込まれます。チャットへの添付とワークフローへの読み込みを、1回のドロップだけで済ませられます。
 6. あとは通常通りワークフローを実行するだけです
@@ -65,7 +67,8 @@ ComfyUIの Qwen-Image-Edit 用テキストエンコーダー(Qwen2.5-VL-7B、Qwe
 ## OpenAI互換API
 
 - `POST /v1/chat/completions`、`GET /v1/models` を、ComfyUI自身のポート上に直接公開しています(別プロセス・別ポート不要)。
-- ペイロード形式はOpenAI Chat Completions互換(`messages`、`content`は文字列または`[{type:"text"}, {type:"image_url"}]`のブロック配列、`tools`/`tool_choice`にも対応)です。ストリーミング(`stream: true`)は非対応で、常に単一のJSONレスポンスを返します。
+- ペイロード形式はOpenAI Chat Completions互換(`messages`、`content`は文字列または`[{type:"text"}, {type:"image_url"}]`のブロック配列、`tools`/`tool_choice`にも対応)です。`stream: true`を付けるとSSE(`chat.completion.chunk`)で逐次返し(v0.9.0以降)、付けなければ従来どおり単一のJSONレスポンスを返します。
+- ストリーミング中に接続を閉じると、次のトークンで生成が止まります(ワークフローの終了待ちの間も止められます)。思考中の内容は`delta.reasoning_content`、ツール呼び出しは最後にまとめて`delta.tool_calls`で届きます。Max tokensに達した場合の`finish_reason`は`length`です。
 - 外部ツールをこのエンドポイントに向けることができます。[ComfyUI-Workflow-Studio](https://github.com/ketle-man/ComfyUI-Workflow-Studio)のAI TOOLタブが「LM Studio」/「Lemonade」バックエンドとして送るリクエスト形式(エンドポイント・非ストリーミング・画像添付・tool calling)は、いずれもコードレベルの比較でこのAPIと一致することを確認済みです。Backend URLをこのComfyUIのアドレスに向けるだけで追加実装なしに接続できる見込みですが、実際に2つのインスタンスを繋いだ動作確認はまだ行っていません。
 - プロンプトに埋め込む前に、Qwenの特殊トークン(`<|im_start|>`等)がユーザー入力・ツール結果に含まれていても無害化するサニタイズ処理が入っています(ロール偽装によるプロンプトインジェクション対策、`py/chat_template.py`の`_sanitize`)。
 

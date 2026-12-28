@@ -54,6 +54,7 @@ function ensureStyles() {
 .chat-te-msg-user { align-self: flex-end; background: var(--comfy-menu-bg, #3a3f5c); }
 .chat-te-msg-assistant { align-self: flex-start; background: var(--comfy-input-bg, #2a2a2a); }
 .chat-te-msg img { max-width: 100%; border-radius: 6px; margin-top: 4px; display: block; }
+.chat-te-msg-thinking { max-height: 7em; overflow-y: auto; font-size: 11px; opacity: 0.6; border-left: 2px solid var(--border-color, #555); padding-left: 6px; }
 .chat-te-msg-actions { margin-top: 4px; display: flex; gap: 6px; }
 .chat-te-msg-actions button { font-size: 11px; padding: 2px 6px; }
 
@@ -141,24 +142,57 @@ async function extractVideoFrames(file, count, maxSide = 512) {
     }
 }
 
-async function callChatTE(messages, { maxTokens = 512, temperature = 0.7, enableThinking = false } = {}) {
+// Yields the lines of a streamed (server-sent events) response.
+async function* readLines(body) {
+    const reader = body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = "";
+    for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return;
+        const lines = (buffer + value).split("\n");
+        buffer = lines.pop();
+        yield* lines;
+    }
+}
+
+// Streams one reply. onUpdate({content, reasoning}) is called as text arrives,
+// onStart() when the server stops waiting (for a running workflow) and begins.
+// Aborting `signal` closes the connection, which is what stops the generation.
+async function streamChatTE(messages, { maxTokens = 512, temperature = 0.7, enableThinking = false, signal, onStart, onUpdate } = {}) {
     const res = await fetch("/v1/chat/completions", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal,
         body: JSON.stringify({
             model: "qwen2.5-vl-chat-te",
             messages,
             max_tokens: maxTokens,
             temperature,
             enable_thinking: enableThinking,
-            stream: false,
+            stream: true,
         }),
     });
-    const data = await res.json().catch(() => ({}));
     if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
         throw new Error(data?.error?.message || data?.error || `HTTP ${res.status}`);
     }
-    return data.choices?.[0]?.message || {};
+    const reply = { content: "", reasoning: "", finishReason: null };
+    for await (const line of readLines(res.body)) {
+        if (line.startsWith(": generating")) onStart?.();
+        if (!line.startsWith("data: ")) continue;
+        const payload = line.slice(6);
+        if (payload === "[DONE]") return reply;
+        const data = JSON.parse(payload);
+        if (data.error) throw new Error(data.error.message);
+        const choice = data.choices[0];
+        reply.content += choice.delta.content || "";
+        reply.reasoning += choice.delta.reasoning_content || "";
+        reply.finishReason = choice.finish_reason || reply.finishReason;
+        // The last chunk carries the complete reply, see _stream_chat() in py/routes.py.
+        if (typeof data.chat_te?.content === "string") reply.content = data.chat_te.content;
+        onUpdate?.(reply);
+    }
+    throw new Error("connection to ComfyUI was lost");
 }
 
 // Best-effort: find a widget matching `predicate` on the currently selected
@@ -259,6 +293,7 @@ function buildPanel(container) {
                     <textarea id="chat-te-textinput" class="chat-te-textinput" placeholder="Message... (Enter to send, Shift+Enter for newline)"></textarea>
                     <div class="chat-te-send-row">
                         <button id="chat-te-send-btn">Send</button>
+                        <button id="chat-te-stop-btn" title="Stop generating and keep what has been written so far" style="display:none">&#9632; Stop</button>
                         <button id="chat-te-clear-btn">Clear</button>
                         <span id="chat-te-chatstatus" class="chat-te-chatstatus"></span>
                     </div>
@@ -289,10 +324,12 @@ function buildPanel(container) {
     const attachClear = container.querySelector("#chat-te-attach-clear");
     const textInput = container.querySelector("#chat-te-textinput");
     const sendBtn = container.querySelector("#chat-te-send-btn");
+    const stopBtn = container.querySelector("#chat-te-stop-btn");
     const clearBtn = container.querySelector("#chat-te-clear-btn");
     const chatStatusEl = container.querySelector("#chat-te-chatstatus");
 
     let history = []; // {role, text, imageDataUrls?}
+    let activeChat = null; // AbortController of the reply being generated
     let attachedImages = []; // data URLs (one for an image, N sampled frames for a video), used for the chat preview + vision payload
     let attachedImageUpload = null; // {name, subfolder, type} once staged into ComfyUI's input/ folder
 
@@ -511,44 +548,86 @@ function buildPanel(container) {
         if (file && (file.type.startsWith("image/") || file.type.startsWith("video/"))) await attachFile(file);
     });
 
-    function appendBubble(role, text, imageDataUrls) {
+    // Follow new text only if the user hasn't scrolled up to read something.
+    function keepScrolledToEnd(change) {
+        const atEnd = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 30;
+        change();
+        if (atEnd) messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
+
+    function appendBubble(role) {
         const div = document.createElement("div");
         div.className = `chat-te-msg chat-te-msg-${role}`;
-        if (text) div.appendChild(document.createTextNode(text));
+        messagesEl.appendChild(div);
+        messagesEl.scrollTop = messagesEl.scrollHeight;
+        return div;
+    }
+
+    function appendUserBubble(text, imageDataUrls) {
+        const div = appendBubble("user");
+        div.textContent = text;
         for (const url of imageDataUrls || []) {
             const img = document.createElement("img");
             img.src = url;
             div.appendChild(img);
         }
-        if (role === "assistant" && text) {
-            const actions = document.createElement("div");
-            actions.className = "chat-te-msg-actions";
-            const sendToEncoderBtn = document.createElement("button");
-            sendToEncoderBtn.textContent = "Send to encoder";
-            sendToEncoderBtn.addEventListener("click", () => {
-                const widget = findPromptWidget();
-                if (!widget) {
-                    setChatStatus("No prompt widget found (select a text-encoder node)", "err");
-                    return;
-                }
-                widget.value = text;
-                widget.callback?.(widget.value);
-                app.graph.setDirtyCanvas(true, true);
-            });
-            actions.appendChild(sendToEncoderBtn);
-            div.appendChild(actions);
-        }
-        messagesEl.appendChild(div);
         messagesEl.scrollTop = messagesEl.scrollHeight;
+        return div;
+    }
+
+    function addReplyActions(div, text) {
+        const actions = document.createElement("div");
+        actions.className = "chat-te-msg-actions";
+        const sendToEncoderBtn = document.createElement("button");
+        sendToEncoderBtn.textContent = "Send to encoder";
+        sendToEncoderBtn.addEventListener("click", () => {
+            const widget = findPromptWidget();
+            if (!widget) {
+                setChatStatus("No prompt widget found (select a text-encoder node)", "err");
+                return;
+            }
+            widget.value = text;
+            widget.callback?.(widget.value);
+            app.graph.setDirtyCanvas(true, true);
+        });
+        actions.appendChild(sendToEncoderBtn);
+        div.appendChild(actions);
+    }
+
+    // The bubble of a reply in progress: reasoning (dimmed) until the answer starts.
+    function showPartialReply(div, { content, reasoning }) {
+        keepScrolledToEnd(() => {
+            if (content) {
+                div.textContent = content;
+                return;
+            }
+            let reasoningEl = div.firstElementChild;
+            if (!reasoningEl) {
+                reasoningEl = document.createElement("div");
+                reasoningEl.className = "chat-te-msg-thinking";
+                div.appendChild(reasoningEl);
+            }
+            reasoningEl.textContent = reasoning;
+            reasoningEl.scrollTop = reasoningEl.scrollHeight;
+        });
+    }
+
+    function setBusy(controller) {
+        activeChat = controller;
+        sendBtn.style.display = controller ? "none" : "";
+        stopBtn.style.display = controller ? "" : "none";
     }
 
     async function sendMessage() {
         const text = textInput.value.trim();
-        if (!text) return;
+        if (!text || activeChat) return;
 
-        const userMsg = { role: "user", text, imageDataUrls: attachedImages };
-        history.push(userMsg);
-        appendBubble("user", text, attachedImages);
+        const images = attachedImages;
+        history.push({ role: "user", text, imageDataUrls: images });
+        const turnHistory = history; // Clear replaces the array; a late reply must not land in the new one
+        const userBubble = appendUserBubble(text, images);
+        let replyBubble = null;
+        let replyText = "";
 
         textInput.value = "";
         // Deliberately not clearing the attachment here: the preview and its
@@ -557,8 +636,10 @@ function buildPanel(container) {
         // only the explicit clear ("x") button or attaching a new image
         // resets it (see setAttachedImages / attachClear below).
 
-        sendBtn.disabled = true;
-        setChatStatus("Thinking...", "");
+        const controller = new AbortController();
+        setBusy(controller);
+        setChatStatus("Waiting for ComfyUI...", "");
+        let endStatus = ["", ""];
 
         try {
             const wireMessages = history.map((m) => {
@@ -578,44 +659,75 @@ function buildPanel(container) {
             const fullMessages = sysPrompt ? [{ role: "system", content: sysPrompt }, ...wireMessages] : wireMessages;
 
             const maxTokens = Math.max(1, parseInt(maxTokensEl.value, 10) || 512);
-            const reply = await callChatTE(fullMessages, { maxTokens, enableThinking: thinkingEl.checked });
-            const replyText = reply.content || "";
-            history.push({ role: "assistant", text: replyText });
-            appendBubble("assistant", replyText);
-            setChatStatus("", "");
+            const reply = await streamChatTE(fullMessages, {
+                maxTokens,
+                enableThinking: thinkingEl.checked,
+                signal: controller.signal,
+                onStart: () => setChatStatus("Thinking...", ""),
+                onUpdate: (partial) => {
+                    if (!partial.content && !partial.reasoning) return;
+                    replyBubble ??= appendBubble("assistant");
+                    replyText = partial.content;
+                    showPartialReply(replyBubble, partial);
+                    if (replyText) setChatStatus("Writing...", "");
+                },
+            });
+            if (reply.finishReason === "length") endStatus = ["Reached Max tokens", ""];
         } catch (e) {
-            history.pop();
-            messagesEl.removeChild(messagesEl.lastChild);
-            textInput.value = text;
-            setChatStatus(`Error: ${e.message}`, "err");
+            endStatus = controller.signal.aborted ? ["Stopped", ""] : [`Error: ${e.message}`, "err"];
+            if (!replyText && turnHistory === history) {
+                // Nothing to keep: take the message back so it can be edited and sent again.
+                history.pop();
+                userBubble.remove();
+                replyBubble?.remove();
+                if (!textInput.value) textInput.value = text;
+                replyBubble = null;
+            }
+            if (!replyText) return;
         } finally {
-            sendBtn.disabled = false;
+            if (activeChat === controller) {
+                setBusy(null);
+                setChatStatus(...endStatus);
+            }
         }
+
+        turnHistory.push({ role: "assistant", text: replyText });
+        replyBubble ??= appendBubble("assistant");
+        if (replyText) keepScrolledToEnd(() => addReplyActions(replyBubble, replyText));
     }
 
+    stopBtn.addEventListener("click", () => activeChat?.abort());
     sendBtn.addEventListener("click", sendMessage);
     textInput.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" && !e.shiftKey) {
+        // isComposing: this Enter only confirms an IME conversion (Japanese, Chinese...).
+        if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
             e.preventDefault();
             sendMessage();
         }
     });
     clearBtn.addEventListener("click", () => {
         history = [];
+        activeChat?.abort();
+        setBusy(null);
         messagesEl.innerHTML = "";
         setChatStatus("", "");
     });
+
+    return () => activeChat?.abort();
 }
 
 app.registerExtension({
     name: "chat_te.panel",
     async setup() {
+        let stopActiveChat = null;
         app.extensionManager.registerSidebarTab({
             id: "chat-te-sidebar",
             title: "Chat TE",
             icon: "pi pi-comments",
             type: "custom",
-            render: (container) => buildPanel(container),
+            render: (container) => { stopActiveChat = buildPanel(container); },
+            // The conversation goes away with the panel, so don't keep generating for it.
+            destroy: () => stopActiveChat?.(),
         });
     },
 });

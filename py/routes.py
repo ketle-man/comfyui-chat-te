@@ -8,12 +8,17 @@ this ComfyUI instance works without changes on that side.
 """
 
 import asyncio
+import contextlib
+import json
 import logging
+import threading
+import time
+import uuid
 
 from aiohttp import web
 
 from .model_filenames import is_supported_qwen_vl_filename
-from .turn import TurnTimeoutError, comfy_turn
+from .turn import ChatCancelled, TurnTimeoutError, comfy_turn
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +106,107 @@ async def handle_models(request: web.Request) -> web.Response:
     return web.json_response({"object": "list", "data": [{"id": model_id, "object": "model"}]})
 
 
+@contextlib.contextmanager
+def _locked(lock, cancel):
+    """`with lock:` that gives up with ChatCancelled once `cancel` is set."""
+    while not lock.acquire(timeout=0.2):
+        if cancel.is_set():
+            raise ChatCancelled("Stopped")
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+async def _stream_chat(request: web.Request, run, model_id: str) -> web.StreamResponse:
+    """Answer with OpenAI-style server-sent events while run(on_start, on_partial, cancel)
+    generates in a thread.
+
+    Closing the connection is the way to stop: it ends the generation at the next
+    token, or the wait for a running workflow. Two additions to the OpenAI format,
+    both ignored by other clients: the comment ": generating" when the wait is over,
+    and `chat_te.content`, the complete reply, in the last chunk. The latter matters
+    in the rare case that finished output reads differently from its beginning (a
+    reply that turns out to have been reasoning, closed by a lone </think>)."""
+    response = web.StreamResponse(headers={
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",
+    })
+    base = {"id": f"chatcmpl-{uuid.uuid4().hex[:12]}", "object": "chat.completion.chunk",
+            "created": int(time.time()), "model": model_id}
+    loop = asyncio.get_running_loop()
+    events = asyncio.Queue()
+    cancel = threading.Event()
+    sent = {"content": "", "reasoning_content": ""}
+
+    async def send(payload):
+        await response.write(f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8"))
+
+    async def send_delta(delta, finish_reason=None, **extra):
+        await send({**base, "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}], **extra})
+
+    async def send_growth(key, text):
+        if len(text) > len(sent[key]) and text.startswith(sent[key]):
+            new, sent[key] = text[len(sent[key]):], text
+            await send_delta({key: new})
+
+    def post(event):
+        loop.call_soon_threadsafe(events.put_nowait, event)
+
+    task = asyncio.create_task(asyncio.to_thread(
+        run, lambda: post(("start",)), lambda content, reasoning: post(("partial", content, reasoning)), cancel))
+    task.add_done_callback(lambda _task: events.put_nowait(("end",)))
+    try:
+        await response.prepare(request)
+        await send_delta({"role": "assistant", "content": ""})
+        quiet_since = loop.time()
+        while True:
+            try:
+                event = await asyncio.wait_for(events.get(), 0.5)
+            except asyncio.TimeoutError:
+                if request.transport is None or request.transport.is_closing():
+                    raise ConnectionResetError("client went away")
+                if loop.time() - quiet_since > 10:
+                    await response.write(b": waiting\n\n")
+                    quiet_since = loop.time()
+                continue
+            quiet_since = loop.time()
+            if event[0] == "start":
+                await response.write(b": generating\n\n")
+            elif event[0] == "partial":
+                await send_growth("reasoning_content", event[2])
+                await send_growth("content", event[1])
+            else:
+                break
+
+        try:
+            result = task.result()
+        except (TurnTimeoutError, ChatCancelled) as e:
+            await send({"error": {"message": str(e)}})
+        except Exception as e:
+            logger.error("Chat TE: generation failed", exc_info=e)
+            await send({"error": {"message": str(e)}})
+        else:
+            await send_growth("content", result.content)
+            finish_reason = "length" if result.truncated else "stop"
+            if result.tool_calls:
+                await send_delta({"tool_calls": [{"index": i, **call} for i, call in enumerate(result.tool_calls)]})
+                finish_reason = "tool_calls"
+            await send_delta({}, finish_reason, chat_te={"content": result.content})
+        await response.write(b"data: [DONE]\n\n")
+        await response.write_eof()
+    except ConnectionError:
+        logger.info("Chat TE: client closed the connection, stopping")
+    finally:
+        cancel.set()
+        # Let the thread finish (and mark its exception as seen) before the handler ends.
+        await asyncio.wait([task])
+        if not task.cancelled():
+            task.exception()
+    return response
+
+
 async def handle_chat_completions(request: web.Request) -> web.Response:
     from .chat_engine import run_chat
     from .chat_state import STATE
@@ -124,8 +230,11 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
         # one real model, Qwen3-VL-4B).
         enable_thinking = bool(body.get("enable_thinking", True))
 
-        def _run():
-            with comfy_turn(), STATE.lock:  # in this order, see handle_load
+        def _run(on_start=None, on_partial=None, cancel=None):
+            cancel = cancel or threading.Event()
+            with comfy_turn(cancel=cancel), _locked(STATE.lock, cancel):  # in this order, see handle_load
+                if on_start is not None:
+                    on_start()
                 return run_chat(
                     STATE.clip,
                     messages,
@@ -135,9 +244,14 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
                     top_p=top_p,
                     seed=seed,
                     enable_thinking=enable_thinking,
+                    on_partial=on_partial,
+                    cancel=cancel,
                 )
 
-        content, tool_calls = await asyncio.to_thread(_run)
+        if body.get("stream") is True:
+            return await _stream_chat(request, _run, STATE.model_name or "qwen2.5-vl-chat-te")
+
+        content, tool_calls, _truncated = await asyncio.to_thread(_run)
 
         message = {"role": "assistant", "content": content}
         finish_reason = "stop"

@@ -190,6 +190,29 @@ def strip_thinking(raw_text):
     return _THINK_BLOCK_RE.sub("", raw_text)
 
 
+_HELD_TAGS = ("<think>", "</think>", "<tool_call>")
+
+
+def split_partial(raw_text):
+    """Split a response that is still being generated into (content, reasoning).
+
+    `content` is the part of the visible reply that later tokens can no longer
+    change: it stops before an open <think> or <tool_call>, before a trailing
+    piece of such a tag, and before trailing whitespace (the finished reply is
+    stripped) or a half-decoded character. `reasoning` is the text of a <think>
+    block that is still open, else ""."""
+    text = strip_thinking(raw_text).rstrip("\ufffd")
+    for tag in _HELD_TAGS:
+        size = next((n for n in range(len(tag) - 1, 0, -1) if text.endswith(tag[:n])), 0)
+        if size:
+            text = text[:-size]
+            break
+    text, _, reasoning = text.partition("<think>")
+    if "<tool_call>" in text:
+        text, reasoning = text.split("<tool_call>", 1)[0], ""
+    return text.strip(), reasoning.strip()
+
+
 def extract_tool_calls(raw_text):
     """Split a generated response into (visible_content, tool_calls_or_None)."""
     matches = _TOOL_CALL_RE.findall(raw_text)

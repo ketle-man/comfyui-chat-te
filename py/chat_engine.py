@@ -16,13 +16,16 @@ import contextlib
 import inspect
 import io as _io
 import random
+import time
+from typing import NamedTuple, Optional
 
 import numpy as np
 import torch
 from PIL import Image
 
 from . import chat_state
-from .chat_template import build_prompt, extract_tool_calls, strip_thinking
+from .chat_template import build_prompt, extract_tool_calls, split_partial, strip_thinking
+from .turn import ChatCancelled
 
 
 def _ensure_prompt_server_progress_state():
@@ -73,6 +76,32 @@ def _decode_image_ref(ref) -> torch.Tensor:
     return torch.from_numpy(arr).unsqueeze(0)
 
 
+class ChatResult(NamedTuple):
+    content: str
+    tool_calls: Optional[list]
+    truncated: bool  # ended by max_tokens rather than by the model
+
+
+@contextlib.contextmanager
+def _watch_tokens(callback):
+    """Calls callback(ids_so_far) after every generated token (ComfyUI v0.47+).
+    An exception it raises ends the generation; generate() cleans up after itself.
+    On older ComfyUI the callback is never called."""
+    try:
+        from comfy.text_encoders.token_stream import stream_generated_tokens
+    except ImportError:
+        yield
+        return
+    with stream_generated_tokens(callback):
+        yield
+
+
+def _interrupted_exception():
+    import comfy.model_management
+
+    return comfy.model_management.InterruptProcessingException
+
+
 def run_chat(
     clip,
     messages,
@@ -85,8 +114,15 @@ def run_chat(
     repetition_penalty=1.05,
     seed=None,
     enable_thinking=True,
+    on_partial=None,
+    cancel=None,
 ):
-    """Returns (visible_text, tool_calls_or_None).
+    """Returns a ChatResult.
+
+    on_partial(content, reasoning): called during generation with the reply so
+    far, see chat_template.split_partial().
+    cancel: threading.Event; once set, generation ends at the next token with
+    ChatCancelled.
 
     enable_thinking defaults to True -- i.e. by default nothing is appended
     to the prompt and the model is left to its own natural behavior. This
@@ -117,19 +153,44 @@ def run_chat(
         # even when do_sample=False, so this must never be None.
         seed = random.randint(0, 2**31 - 1)
 
+    next_partial = 0.0
+
+    def on_token(ids):
+        nonlocal next_partial
+        if cancel is not None and cancel.is_set():
+            raise ChatCancelled("Stopped")
+        started = time.monotonic()
+        if on_partial is None or started < next_partial:
+            return
+        on_partial(*split_partial(clip.decode(ids, skip_special_tokens=True)))
+        # Decoding restarts from the first token each time, so long replies cost more:
+        # keep it below about a tenth of the time.
+        now = time.monotonic()
+        next_partial = now + max(0.08, 10 * (now - started))
+
+    if cancel is not None and cancel.is_set():
+        raise ChatCancelled("Stopped")
     tokens = clip.tokenize(prompt_text, images=images)
     # inference_mode: the same environment ComfyUI's prompt worker gives a node.
-    with torch.inference_mode(), _own_model_state(clip) as state_kwargs:
-        token_ids = clip.generate(
-            tokens,
-            do_sample=temperature > 0,
-            max_length=max_tokens,
-            temperature=max(temperature, 0.01),
-            top_k=top_k,
-            top_p=top_p,
-            repetition_penalty=repetition_penalty,
-            seed=seed,
-            **state_kwargs,
-        )
+    try:
+        with torch.inference_mode(), _own_model_state(clip) as state_kwargs, _watch_tokens(on_token):
+            token_ids = clip.generate(
+                tokens,
+                do_sample=temperature > 0,
+                max_length=max_tokens,
+                temperature=max(temperature, 0.01),
+                top_k=top_k,
+                top_p=top_p,
+                repetition_penalty=repetition_penalty,
+                seed=seed,
+                **state_kwargs,
+            )
+    except _interrupted_exception():
+        # ComfyUI's Cancel reaches a chat only in versions where it is one global flag. The
+        # exception is a BaseException there too, which would escape the HTTP handler.
+        raise ChatCancelled("Interrupted by ComfyUI's Cancel") from None
     raw_text = clip.decode(token_ids, skip_special_tokens=True)
-    return extract_tool_calls(strip_thinking(raw_text))
+    content, tool_calls = extract_tool_calls(strip_thinking(raw_text))
+    # The last token of a reply the model ended itself is a special (stop) token.
+    truncated = len(token_ids) >= max_tokens and bool(clip.decode(token_ids[-1:], skip_special_tokens=True))
+    return ChatResult(content, tool_calls, truncated)
