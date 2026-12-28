@@ -134,22 +134,14 @@ def run_chat(
     cancel: threading.Event; once set, generation ends at the next token with
     ChatCancelled.
 
-    enable_thinking defaults to True -- i.e. by default nothing is appended
-    to the prompt and the model is left to its own natural behavior. This
-    was verified to matter in practice, not just in principle: on
-    Qwen3-VL-4B (tied embeddings -- no independent lm_head weight, see
-    chat_state.py), explicitly appending the empty <think></think> block
-    used to force enable_thinking=False produced broken, echo-like output,
-    while leaving the prompt alone (enable_thinking=True) generated
-    correctly. Qwen3-VL-8B (real lm_head) handled the no-think block fine.
-    Tying embeddings is a legitimate, lower-fidelity way to compute logits
-    (see comfy/text_encoders/llama.py BaseQwen3.logits()), and that reduced
-    fidelity apparently makes it more sensitive to this particular prompt
-    shape -- so True is the safe default across both."""
+    enable_thinking: False makes models that think by default answer at once;
+    see chat_state.supports_thinking_mode() for the ones it applies to."""
     _ensure_prompt_server_progress_state()
 
     transformer = chat_state.find_transformer(clip)
-    thinking_capable = transformer is not None and chat_state.supports_thinking_mode(transformer)
+    thinking_capable = transformer is not None and chat_state.supports_thinking_mode(
+        transformer, chat_state.STATE.model_name
+    )
     tokenizer = _inner_tokenizer(clip)
     prefix_ids = []
     if gemma := chat_state.is_gemma4(transformer):

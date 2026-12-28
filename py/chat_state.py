@@ -164,22 +164,18 @@ def is_wevisone(transformer) -> bool:
     return any(cls.__name__ == "WeVisOne" for cls in type(transformer).__mro__)
 
 
-def supports_thinking_mode(transformer) -> bool:
-    """Qwen3 (including Qwen3-VL) defaults to "thinking mode" -- a
-    <think>...</think> block emitted before the real answer -- and relies on
-    an explicit empty think block in the prompt to suppress it. Qwen2.5-VL
-    has no such convention, so unconditionally appending that block there
-    would just be confusing, unrequested-looking text. Distinguished via the
-    model's own config class name: every Qwen3(-VL) config in
-    comfy/text_encoders/llama.py is named "Qwen3...Config"; Qwen25_7BVLI's is
-    not.
-
-    WeVisOne-VL is built on Qwen3-VL but never thinks, and the empty block makes it
-    answer plain questions as if they were about an image."""
-    if is_wevisone(transformer):
-        return False
-    config = getattr(getattr(transformer, "model", None), "config", None)
-    return "Qwen3" in type(config).__name__ if config is not None else False
+def supports_thinking_mode(transformer, model_name=None) -> bool:
+    """Whether an explicit empty <think></think> block in the prompt is this
+    model's way to answer without thinking first. That holds for Qwen3.5/3.8 and
+    for the "Thinking" edition of Qwen3-VL, which only the file name tells apart
+    from the Instruct edition. Qwen3-VL Instruct (and WeVisOne-VL, built on it)
+    never thinks: there the block causes empty multi-turn replies, stray text
+    around tool calls, or answers about an image that isn't there. Qwen2.5-VL has
+    no such convention either."""
+    name = _config_name(transformer)
+    if name.startswith("Qwen3VL"):
+        return "thinking" in (model_name or "").lower()
+    return name == "Qwen35Config"
 
 
 def _guess_qwen_text_encoder_path():

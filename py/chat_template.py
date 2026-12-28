@@ -112,7 +112,7 @@ def build_prompt(messages, tools=None, system_prompt=None, append_no_think=False
     prompt_text -- the caller decodes these into tensors before calling
     clip.tokenize(text, images=...).
 
-    append_no_think: Qwen3(-VL) convention for suppressing its default
+    append_no_think: Qwen3 convention for suppressing its default
     "thinking" preamble is an explicit empty <think></think> block right
     after the assistant turn opens. Only meaningful for Qwen3-family models
     -- the caller (chat_engine.py) is responsible for only passing True when

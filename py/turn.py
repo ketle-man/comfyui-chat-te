@@ -13,7 +13,7 @@ nodes of one), and the prompt worker in turn waits for it.
 
 A *synchronous* node that calls Chat TE over HTTP holds the turn while it waits
 for our answer, so waiting forever would deadlock. The wait is therefore
-bounded (CHAT_TE_MAX_WAIT seconds, default 300) and ends in TurnTimeoutError.
+bounded (MAX_WAIT seconds) and ends in TurnTimeoutError.
 
 On ComfyUI versions without turns this is a no-op.
 """
@@ -23,11 +23,12 @@ import concurrent.futures
 import contextlib
 import functools
 import logging
-import os
 import threading
 import time
 
 logger = logging.getLogger(__name__)
+
+MAX_WAIT = 300.0
 
 _executor = None
 _loop = None
@@ -39,13 +40,6 @@ class TurnTimeoutError(RuntimeError):
 
 class ChatCancelled(RuntimeError):
     """The chat was stopped before it finished."""
-
-
-def _max_wait():
-    try:
-        return max(1.0, float(os.environ.get("CHAT_TE_MAX_WAIT", "300")))
-    except ValueError:
-        return 300.0
 
 
 def install():
@@ -125,7 +119,7 @@ def comfy_turn(max_wait=None, cancel=None):
         return
 
     turn = _Turn()
-    max_wait = _max_wait() if max_wait is None else max_wait
+    max_wait = MAX_WAIT if max_wait is None else max_wait
     future = asyncio.run_coroutine_threadsafe(_acquire(executor, turn), loop)
     try:
         _wait_for_grant(future, max_wait, cancel)
