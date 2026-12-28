@@ -28,6 +28,9 @@ from .chat_template import build_prompt, extract_tool_calls, split_partial, stri
 from .turn import ChatCancelled
 
 
+DEFAULT_REPETITION_PENALTY = 1.05
+
+
 def _ensure_prompt_server_progress_state():
     """comfy.utils.ProgressBar (used inside CLIP.generate()'s token loop) reads
     PromptServer.instance.last_prompt_id when no prompt_id is otherwise
@@ -111,7 +114,8 @@ def run_chat(
     temperature=0.7,
     top_p=0.9,
     top_k=50,
-    repetition_penalty=1.05,
+    repetition_penalty=DEFAULT_REPETITION_PENALTY,
+    presence_penalty=0.0,
     seed=None,
     enable_thinking=True,
     on_partial=None,
@@ -182,6 +186,7 @@ def run_chat(
                 top_k=top_k,
                 top_p=top_p,
                 repetition_penalty=repetition_penalty,
+                presence_penalty=presence_penalty,
                 seed=seed,
                 **state_kwargs,
             )

@@ -158,7 +158,7 @@ async function* readLines(body) {
 // Streams one reply. onUpdate({content, reasoning}) is called as text arrives,
 // onStart() when the server stops waiting (for a running workflow) and begins.
 // Aborting `signal` closes the connection, which is what stops the generation.
-async function streamChatTE(messages, { maxTokens = 512, temperature = 0.7, enableThinking = false, signal, onStart, onUpdate } = {}) {
+async function streamChatTE(messages, { maxTokens = 512, temperature = 0.7, enableThinking = false, repetitionPenalty, presencePenalty, signal, onStart, onUpdate } = {}) {
     const res = await fetch("/v1/chat/completions", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -169,6 +169,8 @@ async function streamChatTE(messages, { maxTokens = 512, temperature = 0.7, enab
             max_tokens: maxTokens,
             temperature,
             enable_thinking: enableThinking,
+            repetition_penalty: repetitionPenalty,
+            presence_penalty: presencePenalty,
             stream: true,
         }),
     });
@@ -274,6 +276,15 @@ function buildPanel(container) {
                     <input id="chat-te-max-tokens" type="number" min="1" max="8192" step="1" value="512">
                 </div>
                 <div class="chat-te-row">
+                    <label class="chat-te-inline-label" for="chat-te-rep-penalty" title="Raise this a little (1.1 - 1.2) if replies repeat themselves. 1 = off. Around 1.4 the wording starts to break down.">Repetition penalty</label>
+                    <input id="chat-te-rep-penalty" type="number" min="1" max="1.5" step="0.05">
+                </div>
+                <div class="chat-te-row">
+                    <label class="chat-te-inline-label" for="chat-te-pres-penalty" title="Pushes the model towards words it has not used yet. 0 = off. Useful for long tag lists; can harm replies that need the same words again.">Presence penalty</label>
+                    <input id="chat-te-pres-penalty" type="number" min="0" max="2" step="0.1">
+                    <button id="chat-te-penalty-reset" title="Back to the defaults (1.05 / 0)">Reset</button>
+                </div>
+                <div class="chat-te-row">
                     <label class="chat-te-inline-label" for="chat-te-video-frames" title="Frames sampled evenly from an attached video; each frame costs as many vision tokens as one image">Video frames</label>
                     <input id="chat-te-video-frames" type="number" min="1" max="32" step="1" value="8">
                 </div>
@@ -347,6 +358,35 @@ function buildPanel(container) {
         try {
             localStorage.setItem(SYSTEM_PROMPT_STORAGE_KEY, sysPromptEl.value);
         } catch (e) { /* ignore */ }
+    });
+
+    // Numeric settings that survive a reload. Out-of-range or empty input is put
+    // back in range when the field loses focus.
+    function persistentNumber(selector, storageKey, fallback) {
+        const el = container.querySelector(selector);
+        const clean = (raw) => {
+            const value = parseFloat(raw);
+            return Number.isFinite(value) ? Math.min(Number(el.max), Math.max(Number(el.min), value)) : fallback;
+        };
+        const set = (value) => {
+            el.value = value;
+            try {
+                localStorage.setItem(storageKey, String(value));
+            } catch (e) { /* ignore */ }
+        };
+        let saved = null;
+        try {
+            saved = localStorage.getItem(storageKey);
+        } catch (e) { /* ignore */ }
+        el.value = clean(saved);
+        el.addEventListener("change", () => set(clean(el.value)));
+        return { get: () => clean(el.value), reset: () => set(fallback) };
+    }
+    const repetitionPenalty = persistentNumber("#chat-te-rep-penalty", "chat-te-repetition-penalty", 1.05);
+    const presencePenalty = persistentNumber("#chat-te-pres-penalty", "chat-te-presence-penalty", 0);
+    container.querySelector("#chat-te-penalty-reset").addEventListener("click", () => {
+        repetitionPenalty.reset();
+        presencePenalty.reset();
     });
 
     // Persistent status (model load state) -- lives in the settings panel
@@ -662,6 +702,8 @@ function buildPanel(container) {
             const reply = await streamChatTE(fullMessages, {
                 maxTokens,
                 enableThinking: thinkingEl.checked,
+                repetitionPenalty: repetitionPenalty.get(),
+                presencePenalty: presencePenalty.get(),
                 signal: controller.signal,
                 onStart: () => setChatStatus("Thinking...", ""),
                 onUpdate: (partial) => {

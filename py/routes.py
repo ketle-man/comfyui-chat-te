@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import threading
 import time
 import uuid
@@ -207,8 +208,18 @@ async def _stream_chat(request: web.Request, run, model_id: str) -> web.StreamRe
     return response
 
 
+def _number_option(body, key, default, low, high):
+    """An optional number from the request; raises ValueError outside low..high."""
+    value = body.get(key)
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not low <= value <= high:
+        raise ValueError(f"{key} must be a number from {low} to {high}")
+    return float(value)
+
+
 async def handle_chat_completions(request: web.Request) -> web.Response:
-    from .chat_engine import run_chat
+    from .chat_engine import DEFAULT_REPETITION_PENALTY, run_chat
     from .chat_state import STATE
 
     if not STATE.is_loaded():
@@ -225,6 +236,11 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
         temperature = body.get("temperature", 0.7)
         top_p = body.get("top_p", 0.9)
         seed = body.get("seed")
+        try:
+            repetition_penalty = _number_option(body, "repetition_penalty", DEFAULT_REPETITION_PENALTY, 0.5, 2.0)
+            presence_penalty = _number_option(body, "presence_penalty", 0.0, -2.0, 2.0)
+        except ValueError as e:
+            return web.json_response({"error": {"message": str(e)}}, status=400)
         # Default True -- see chat_engine.run_chat()'s docstring for why
         # (explicitly suppressing thinking mode broke generation on at least
         # one real model, Qwen3-VL-4B).
@@ -243,6 +259,8 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
                     temperature=temperature,
                     top_p=top_p,
                     seed=seed,
+                    repetition_penalty=repetition_penalty,
+                    presence_penalty=presence_penalty,
                     enable_thinking=enable_thinking,
                     on_partial=on_partial,
                     cancel=cancel,
